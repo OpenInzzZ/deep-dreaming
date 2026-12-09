@@ -8,7 +8,7 @@
  *   node patches/discussion-plaza/tests/mentions.test.mjs
  */
 import assert from 'node:assert/strict'
-import { MAX_WAKE_TARGETS, hasMention, presentWakeTarget, resolveWakeTargets } from '../lib/mentions.js'
+import { MAX_WAKE_TARGETS, analyzeMentions, hasMention, presentWakeTarget, resolveWakeTargets } from '../lib/mentions.js'
 
 let passed = 0
 let failed = 0
@@ -100,6 +100,22 @@ test('重复提及只算一次', () => {
 
 test('拼错的提及不会命中任何人', () => {
   assert.deepEqual(resolveWakeTargets(group, '@nobody 你好', sender), [])
+})
+
+test('analyzeMentions 指出拼错的 @ 并给最近的工作区', () => {
+  const check = analyzeMentions(group, '请 @betta 看一下', sender)
+  assert.deepEqual(check.unmatched, [{ token: 'betta', suggestion: 'beta' }])
+  assert.deepEqual(check.self, [])
+})
+
+test('analyzeMentions 区分「只 @ 自己」与「完全没写 @」', () => {
+  assert.deepEqual(analyzeMentions(group, '@alpha 自己', sender).self, ['alpha'])
+  assert.deepEqual(analyzeMentions(group, '没有点名', sender), { tokens: [], unmatched: [], self: [] })
+})
+
+test('analyzeMentions 忽略邮箱里的 @，也不误报带空格的名字前缀', () => {
+  assert.deepEqual(analyzeMentions(group, '发到 986450453@qq.com', sender).unmatched, [])
+  assert.deepEqual(analyzeMentions(group, '请 @Sitewalk 负责人 确认', sender).unmatched, [])
 })
 
 test('presentWakeTarget 只暴露 key/workspace/name', () => {

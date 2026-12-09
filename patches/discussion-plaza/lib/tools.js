@@ -20,7 +20,7 @@ import {
   sanitizeName,
   summarizeGroup,
 } from './protocol.js'
-import { MAX_WAKE_TARGETS, presentWakeTarget, resolveWakeTargets } from './mentions.js'
+import { MAX_WAKE_TARGETS, analyzeMentions, presentWakeTarget, resolveWakeTargets } from './mentions.js'
 import {
   MAX_LOCK_TTL_SEC,
   MIN_LOCK_TTL_SEC,
@@ -257,7 +257,8 @@ export function createTools(store, hooks = {}) {
         'The returned id is the stable key other sessions query with plaza_read / plaza_append. Use this when you need to discuss ' +
         'something with an agent in another workspace (or leave a durable, shared discussion record). Status starts open; closing ' +
         'needs every participant to confirm. A long-term (standing) group is marked by the human in the plaza panel, not by this ' +
-        'tool; agents cannot close one.',
+        'tool; agents cannot close one. A good opening message states the goal, the repos/branches involved, the evidence needed, ' +
+        'and who must confirm what.',
       parameters: {
         type: 'object',
         properties: {
@@ -371,12 +372,14 @@ export function createTools(store, hooks = {}) {
         'Read one discussion group by id (the same id works from any workspace). Returns the status, participants, close state and ' +
         'messages. Reading marks the group as read for this session (markRead defaults to true), which clears the unread notice. ' +
         'By default only messages newer than your last read are returned (pass sinceSeq: 0 to get the full history; useful for a ' +
-        'long-lived group). Pass includeDoc to get the rendered Markdown mirror too.',
+        'long-lived group). pass sinceSeq: 0 with limit to read only the most recent N messages of a long group. ' +
+        'Pass includeDoc to get the rendered Markdown mirror too.',
       parameters: {
         type: 'object',
         properties: {
           id: { type: 'string', description: 'Discussion group id (dg_…)' },
           sinceSeq: { type: 'integer', description: 'Only return messages with seq greater than this' },
+          limit: { type: 'integer', minimum: 1, description: 'Return at most the last N messages (after sinceSeq); default all' },
           markRead: { type: 'boolean', description: 'Mark read for this session; default true' },
           includeDoc: { type: 'boolean', description: 'Include the rendered Markdown mirror; default false' },
         },
@@ -388,6 +391,7 @@ export function createTools(store, hooks = {}) {
           properties: {
             group: GROUP_SCHEMA,
             messages: { type: 'array', items: MESSAGE_SCHEMA },
+            truncated: { type: 'boolean', description: 'true when older messages were omitted by limit' },
             markdown: { type: 'string' },
           },
         },
@@ -419,6 +423,11 @@ export function createTools(store, hooks = {}) {
               : '(no messages yet)')
           }
           for (const message of messages) lines.push('', `#${message.seq} · ${message.at} · ${message.author}`, message.body)
+          if (value?.truncated === true) {
+            const firstSeq = messages[0]?.seq
+            lines.push('', `(showing the last ${messages.length} of ${group.messageCount} messages` +
+              `${Number.isInteger(firstSeq) ? ` — pass sinceSeq: ${firstSeq - 1} for earlier ones` : ''})`)
+          }
           if (typeof value?.markdown === 'string') lines.push('', '--- document ---', value.markdown)
           return text(lines.join('\n'))
         },
@@ -444,9 +453,12 @@ export function createTools(store, hooks = {}) {
             /* 锁忙 / 锁过期：忽略已读标记，读取本身仍然成功 */
           }
         }
+        const messages = read.messages.filter((message) => message.seq > since)
+        const limit = Number.isInteger(args?.limit) && args.limit > 0 ? args.limit : undefined
         return {
           group: summary,
-          messages: read.messages.filter((message) => message.seq > since),
+          messages: limit === undefined ? messages : messages.slice(-limit),
+          ...(limit !== undefined && messages.length > limit ? { truncated: true } : {}),
           ...(args?.includeDoc === true ? { markdown: read.markdown } : {}),
         }
       },
@@ -586,7 +598,9 @@ export function createTools(store, hooks = {}) {
         'MENTION WAKE — REQUIRED to actually notify another agent: a message with no @workspace and no wake argument is only appended ' +
         'to the group; nobody is woken, the other side sees it when it next reads the group. To wake someone, put @workspace in the ' +
         'body (e.g. "@taikoo-saas 请确认…"; punctuation or CJK text may follow immediately) or pass wake:["<workspace>"]. Only idle, ' +
-        'loaded sessions are woken via followup; busy or unloaded sessions are reported as busy/offline. Pass wake:[] to write silently.',
+        'loaded sessions are woken via followup; busy or unloaded sessions are reported as busy/offline. Pass wake:[] to write silently. ' +
+        'Conventions: put 【repo/branch/commit/status】 on the first line of progress notes; contracts reference the source of truth ' +
+        'instead of copying parameter values; long analyses belong in repo docs with a link here.',
       parameters: {
         type: 'object',
         properties: {
@@ -610,6 +624,24 @@ export function createTools(store, hooks = {}) {
             group: GROUP_SCHEMA,
             joined: { type: 'boolean' },
             lockHeld: { type: 'boolean', description: 'true when the caller kept its lock (lockToken was supplied)' },
+            mentionIssues: {
+              type: 'object',
+              description: 'Why an @mention did not wake anyone: unmatched tokens (with a spelling suggestion) and self-mentions',
+              properties: {
+                unmatched: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      token: { type: 'string' },
+                      suggestion: { type: 'string' },
+                    },
+                    required: ['token'],
+                  },
+                },
+                self: { type: 'array', items: { type: 'string' } },
+              },
+            },
             mentions: {
               type: 'array',
               items: WAKE_TARGET_SCHEMA,
@@ -625,6 +657,8 @@ export function createTools(store, hooks = {}) {
         render: (args, value) => {
           const mentions = Array.isArray(value?.mentions) ? value.mentions : []
           const wake = Array.isArray(value?.wake) ? value.wake : []
+          const unmatched = Array.isArray(value?.mentionIssues?.unmatched) ? value.mentionIssues.unmatched : []
+          const selfOnly = Array.isArray(value?.mentionIssues?.self) ? value.mentionIssues.self : []
           const labeled = labelsFor([...mentions, ...wake])
           const nameOf = (entry) => labeled.get(entry?.key) ?? personLabel(entry)
           const wakeGiven = Array.isArray(args?.wake)
@@ -634,9 +668,22 @@ export function createTools(store, hooks = {}) {
             `Status: ${value?.group?.statusLabel}${value?.lockHeld === true ? ' · write lock still held' : ''}.` +
             (mentions.length > 0 ? `\nMentioned: ${mentions.map(nameOf).join(', ')}.` : '') +
             (requested && mentions.length === 0 ? '\nNo participant matched the wake targets (check workspace / key / name).' : '') +
+            (unmatched.length > 0
+              ? '\nWARNING: ' + unmatched.map((entry) => '@' + entry.token).join('、') +
+                ' 没有匹配到任何参与者（检查工作区/参与者名拼写）' +
+                (unmatched.some((entry) => entry.suggestion !== undefined)
+                  ? '；你是不是要 ' + unmatched.filter((entry) => entry.suggestion !== undefined).map((entry) => '@' + entry.suggestion).join('、')
+                  : '') +
+                '。本次未唤醒任何人。'
+              : '') +
+            (unmatched.length === 0 && selfOnly.length > 0
+              ? '\nWARNING: 你 @ 的是自己（' + selfOnly.map((token) => '@' + token).join('、') + '），本次未唤醒其他人。'
+              : '') +
             // 没 @、也没给 wake：按设计只写不叫。明确回一句，避免模型/人以为对方已被通知到
             // （2026-11-23 的真实案例：回执只有 Wrote，两边都以为唤醒了）。
-            (!wakeGiven && mentions.length === 0 ? '\nWARNING: no one was woken — the body has no @workspace and no wake argument, so this message only reached the group.' : '') +
+            (!wakeGiven && mentions.length === 0 && unmatched.length === 0 && selfOnly.length === 0
+              ? '\nWARNING: no one was woken — the body has no @workspace and no wake argument, so this message only reached the group.'
+              : '') +
             (wake.length > 0 ? `\nWake: ${wake.map((entry) => `${nameOf(entry)} → ${entry.status}`).join(' · ')}.` : ''));
         },
       },
@@ -649,6 +696,7 @@ export function createTools(store, hooks = {}) {
         })
         notify()
         const targets = resolveWakeTargets(written.group, args?.body, identity, args?.wake)
+        const mentionCheck = analyzeMentions(written.group, args?.body, identity)
         const limited = targets.slice(0, MAX_WAKE_TARGETS)
         const overflow = targets.slice(MAX_WAKE_TARGETS)
         let wake = []
@@ -671,6 +719,7 @@ export function createTools(store, hooks = {}) {
           lockHeld: written.lockHeld === true,
           mentions: targets.map(({ participant }) => presentWakeTarget(participant)),
           wake,
+          mentionIssues: { unmatched: mentionCheck.unmatched, self: mentionCheck.self },
         }
       },
     },
@@ -681,7 +730,8 @@ export function createTools(store, hooks = {}) {
         'becomes closed (read-only). The proposer counts as confirmed. If you are the only participant the group closes immediately. ' +
         'Closed groups stay readable but never accept writes again. Any participant can override with plaza_cancel_close. ' +
         'Long-term (standing) groups are refused (STANDING_GROUP): only the human can end one from the plaza panel. ' +
-        'The human can also end any group directly from the panel; that is a human action, not a tool you can call.',
+        'The human can also end any group directly from the panel; that is a human action, not a tool you can call. ' +
+        'Before proposing, append one final 【结论】 message (root cause / decisions / remaining work + owner): closing makes the group read-only, so the digest must exist first.',
       parameters: {
         type: 'object',
         properties: {

@@ -371,6 +371,11 @@ try {
       const fullHistory = await byName.get('plaza_read').execute({ id, sinceSeq: 0 }, execFor(A))
       validate('plaza_read', fullHistory)
       assert.deepEqual(fullHistory.messages.map((message) => message.seq), [1, 2])
+      // 长组只读最近 N 条：limit 截尾并标记 truncated。
+      const tail = await byName.get('plaza_read').execute({ id, sinceSeq: 0, limit: 1 }, execFor(A))
+      validate('plaza_read', tail)
+      assert.deepEqual(tail.messages.map((message) => message.seq), [2])
+      assert.equal(tail.truncated, true)
 
       // 没有新消息时不能误报 "no messages yet"（真实长讨论组里读到过这个误导）。
       const noNew = await byName.get('plaza_read').execute({ id }, execFor(A))
@@ -386,6 +391,15 @@ try {
       liveAgents.set('s-b', { status: 'idle', followup(message) { followed.push(message) } })
       const woken = await byName.get('plaza_append').execute({ id, body: '关于 B 的回复，请 @beta 确认' }, execFor(A))
       validate('plaza_append', woken)
+      // 拼错工作区名：回执必须说「写了 @ 但没匹配到人」并给出建议，而不是当成「没写 @」。
+      const typo = await byName.get('plaza_append').execute({ id, body: '请 @betta 看一下这个结论' }, execFor(A))
+      validate('plaza_append', typo)
+      assert.equal(typo.mentions.length, 0)
+      assert.deepEqual(typo.mentionIssues.unmatched, [{ token: 'betta', suggestion: 'beta' }])
+      const typoText = byName.get('plaza_append').output.render({ body: '请 @betta 看一下这个结论' }, typo)
+        .map((block) => block.text ?? '').join('')
+      assert.ok(typoText.includes('没有匹配到任何参与者'), typoText)
+      assert.ok(typoText.includes('@betta') && typoText.includes('@beta'), typoText)
       assert.deepEqual(woken.mentions.map((entry) => entry.key), ['beta/s-b'])
       assert.equal(woken.wake.length, 1)
       assert.equal(woken.wake[0].status, 'woken')
