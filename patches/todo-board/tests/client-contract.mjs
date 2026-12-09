@@ -550,6 +550,51 @@ if (!canRender) {
     }
   })
 
+  // 3c-d. 「重排编号」：两段式——第一下只取预览（宿主不写库），第二下带 confirm 执行。
+  await checkAsync('the page offers a two-step renumber button that previews before writing', async () => {
+    const PLAN = {
+      count: 3,
+      changes: [
+        { id: 'a', kind: 'todo', title: '甲', from: 5, to: 1 },
+        { id: 'b', kind: 'done', title: '乙', from: 7, to: 1 },
+        { id: 'c', kind: 'branch', title: '丙', from: 9, to: 1 },
+      ],
+      seq: { todo: 1, done: 1, branch: 1 },
+      previousSeq: { todo: 5, done: 7, branch: 9 },
+    }
+    const fetchStub = installFetch(VIEW, { routes: { '/todo-board/renumber': PLAN } })
+    const view = mount(page, { t })
+    const button = () => view.container.querySelector('[data-action="renumber"]')
+    try {
+      // 等清单读回来：读之前按钮是 disabled 的，点它不会有任何动作。
+      await waitFor(() => button() !== null && button().disabled !== true, 'the enabled renumber button')
+      assert.equal(button().getAttribute('data-armed'), 'false', 'the button must start unarmed')
+
+      // 第一下：只发预览请求（args 为空），按钮变成「确认重排 3」，并列出分 kind 条数。
+      button().click()
+      await waitFor(() => button()?.getAttribute('data-armed') === 'true', 'the armed renumber state')
+      const previewCall = fetchStub.calls.find((row) => String(row.url).endsWith('/todo-board/renumber'))
+      assert.ok(previewCall !== undefined, 'the preview call is missing')
+      assert.deepEqual(JSON.parse(previewCall.init.body), { args: {} }, 'the first click must preview only')
+      assert.equal(button().textContent, 'renumberConfirm 3')
+      const notice = view.container.querySelector('.tb-note')
+      assert.ok(notice !== null, 'the preview must explain what will change')
+      assert.ok(notice.textContent.includes('filterTodo 1'), notice.textContent)
+      assert.ok(notice.textContent.includes('filterBranch 1'), notice.textContent)
+
+      // 第二下：POST confirm，才真正执行。
+      button().click()
+      await waitFor(
+        () => fetchStub.calls.some((row) => String(row.url).endsWith('/todo-board/renumber')
+          && JSON.parse(row.init.body)?.args?.confirm === true),
+        'the confirm call',
+      )
+    } finally {
+      view.unmount()
+      fetchStub.restore()
+    }
+  })
+
   // 3d. 空清单：渲染空态而不是崩溃。
   await checkAsync('empty board renders the empty state', async () => {
     const fetchStub = installFetch({ items: [], summary: { counts: { todo: 0, done: 0, branch: 0 } } })

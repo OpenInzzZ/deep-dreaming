@@ -178,7 +178,7 @@ export function renderTodoDoc(board) {
   const lines = [
     '# TODO 清单',
     '',
-    '> 项目待办事项跟踪（跨项目；按 `project` 字段分组，权威数据在 `board.json`）',
+    '> 项目待办事项跟踪（跨项目；按 `project` 字段分组，权威数据在 `board.db`）',
     '',
     '## 目录',
     '',
@@ -216,7 +216,7 @@ export function renderDoneDoc(board) {
   const lines = [
     '# DONE 清单',
     '',
-    '> 已完成事项归档（跨项目；按 `project` 字段分组，权威数据在 `board.json`）',
+    '> 已完成事项归档（跨项目；按 `project` 字段分组，权威数据在 `board.db`）',
     '',
     '## 已完成事项',
   ]
@@ -251,7 +251,7 @@ export function renderBranchDoc(board) {
   const lines = [
     '# 功能分支整理',
     '',
-    '> 跨项目；按模块分组，权威数据在 `board.json`。',
+    '> 跨项目；按模块分组，权威数据在 `board.db`。',
     '',
     '> **硬性规则**：子标题只用 背景 / 根因 / 分支 / SQL / Nacos / 验证 / 上线前置 / 遗留 / 关联，',
     '> 且按此顺序；`**分支**`、`**SQL**`、`**Nacos**` 三段是硬交付物，即使为空也要写一行 `无`。',

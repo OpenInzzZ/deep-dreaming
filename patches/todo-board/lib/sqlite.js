@@ -26,7 +26,8 @@ export const BOARD_DB_FILE = 'board.db'
  *
  * `items` 是唯一的事实表：标量字段拆列，`sections` / `tags` / `flags` 这类
  * 「形状随 kind 变」的字段仍存 JSON 文本（拆成子表会让一次读写变成 N 次 join，
- * 而它们的用途是整条渲染，不是按节查询）。`seq` 是每种 kind 的编号历史水位。
+ * 而它们的用途是整条渲染，不是按节查询）。`seq` 是每种 kind 未归档条目的编号
+ * 水位（归档项不占号）。`meta.schema_version` 记录结构版本，见 `migrateSchema`。
  * `meta` 存结构版本、更新时间与迁移标记。
  */
 const SCHEMA = `
@@ -53,7 +54,6 @@ CREATE TABLE IF NOT EXISTS items (
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS items_kind_number ON items(kind, number);
 CREATE INDEX IF NOT EXISTS items_kind_archived ON items(kind, archived);
 CREATE INDEX IF NOT EXISTS items_project ON items(project);
 CREATE TABLE IF NOT EXISTS seq (
@@ -61,6 +61,39 @@ CREATE TABLE IF NOT EXISTS seq (
   value INTEGER NOT NULL
 );
 `
+
+/** 当前 schema 版本；见 `migrateSchema`。 */
+const SCHEMA_VERSION = 2
+
+/**
+ * 结构迁移：只在版本落后时跑一次，避免每次打开都做 DDL。
+ *
+ * v2 把 `items_kind_number` 的唯一约束改成**只约束未归档条目**的部分索引。
+ * `number` 是用户可见的稳定引用，而归档项已经不再出现在清单/镜像/工具返回值里；
+ * 再让它们占号，面板上的「重排编号」压缩后下一条新增就会跳过一整段（归档项
+ * 越多跳得越远）。归档项保留自己的历史号，允许与活条目重号。
+ * @param db - 已打开的库（基础 schema 已建好）。
+ */
+function migrateSchema(db) {
+  const current = Number.parseInt(String(readMeta(db, 'schema_version') ?? '0'), 10) || 0
+  if (current >= SCHEMA_VERSION) return
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    if (current < 2) {
+      db.exec('DROP INDEX IF EXISTS items_kind_number')
+      db.exec('CREATE UNIQUE INDEX IF NOT EXISTS items_kind_number_live ON items(kind, number) WHERE archived = 0')
+    }
+    writeMeta(db, 'schema_version', String(SCHEMA_VERSION))
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // 事务可能已经因错误自动回滚，这里只兜住二次回滚失败。
+    }
+    throw error
+  }
+}
 
 /**
  * 打开（必要时创建）库并装好 schema。
@@ -78,6 +111,7 @@ export async function openDatabase(file) {
     db.exec('PRAGMA synchronous = NORMAL')
     db.exec('PRAGMA busy_timeout = 10000')
     db.exec(SCHEMA)
+    migrateSchema(db)
     return db
   } catch (error) {
     db.close()

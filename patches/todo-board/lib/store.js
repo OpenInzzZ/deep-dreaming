@@ -326,14 +326,18 @@ async function migrateJsonToDatabase(paths, db) {
  *
  * **不重排已有编号**：编号是创建时分配的稳定引用（界面 `#N`、镜像标题、
  * `done #N` 都读它）。删除/完成中间一条后，后面的编号保持原样，允许出现空洞；
- * 新条目从水位 +1 开始。`seqFloor` 是 board.json 里的历史水位，用作下限，
- * 这样硬删除过的号不会被新条目复用。
+ * 新条目从水位 +1 开始。`seqFloor` 是库里的历史水位，用作下限，这样硬删除过的
+ * 号不会被新条目复用。
+ *
+ * 水位只统计**未归档**条目：归档项已经不在清单/镜像/工具返回值里出现，让它们
+ * 继续占号只会让整理（renumber）压掉空洞后，下一条新增跳过一整段。归档项保留
+ * 自己的历史编号（允许与活条目重号，库里的唯一索引只约束未归档行）。
  *
  * 缺失或重复的编号（手改 JSON、旧数据）会拿到高于水位的号；重复时先出现的那条
  * 保留原号，后面那条补新号。
  * @param items - 事项数组（会被就地改写 `number`）。
  * @param seqFloor - 历史水位 `{ todo, done, branch }`（可选）。
- * @returns 新的 `seq`（各 kind 的最大历史编号）。
+ * @returns 新的 `seq`（各 kind 未归档条目的最大编号）。
  */
 export function assignStableNumbers(items, seqFloor = {}) {
   const seq = { todo: 0, done: 0, branch: 0 }
@@ -342,9 +346,9 @@ export function assignStableNumbers(items, seqFloor = {}) {
     const floor = Number.isInteger(seqFloor?.[kind]) && seqFloor[kind] > 0 ? seqFloor[kind] : 0
     seq[kind] = floor
   }
-  // 保留已有的合法且不重复编号；其余标记为待补。
+  // 未归档条目：编号必须唯一，并抬升水位。
   for (const item of items) {
-    if (!KINDS.includes(item.kind)) continue
+    if (!KINDS.includes(item.kind) || item.archived === true) continue
     if (Number.isInteger(item.number) && item.number > 0 && !used[item.kind].has(item.number)) {
       used[item.kind].add(item.number)
       if (item.number > seq[item.kind]) seq[item.kind] = item.number
@@ -352,12 +356,24 @@ export function assignStableNumbers(items, seqFloor = {}) {
       item.number = undefined
     }
   }
-  // 补号一定高于历史水位，避免复用删除过的编号。
+  // 补号一定高于水位，避免复用删除过的编号。
   for (const item of items) {
     if (item.number !== undefined) continue
+    if (!KINDS.includes(item.kind) || item.archived === true) continue
     seq[item.kind] += 1
     item.number = seq[item.kind]
     used[item.kind].add(item.number)
+  }
+  // 归档条目只留历史痕迹：保留原号（重号无妨），缺号时补一个不抬升水位的号。
+  const spare = { todo: 0, done: 0, branch: 0 }
+  for (const item of items) {
+    if (!KINDS.includes(item.kind) || item.archived !== true) continue
+    if (Number.isInteger(item.number) && item.number > 0) {
+      spare[item.kind] = Math.max(spare[item.kind], item.number)
+      continue
+    }
+    spare[item.kind] = Math.max(spare[item.kind], seq[item.kind]) + 1
+    item.number = spare[item.kind]
   }
   return seq
 }
@@ -417,11 +433,15 @@ export async function exportBoardJson(paths, board) {
 const boardLocks = new Map()
 
 /**
- * 预览一次「手动整理编号」：每个 kind 内按「未归档在前、归档在后」重排成 1..N。
+ * 预览一次「手动整理编号」：每个 kind 内把**未归档**条目按编号重排成 1..N。
  *
  * 这是唯一会主动改变已有编号的入口，必须由用户显式确认：自动重排会让用户
  * 刚才引用的 `#N` 指向另一条，正是稳定编号要避免的问题。整理后旧引用失效，
  * 以新编号为准。
+ *
+ * 归档项不参与重排、也不占新号水位：它们不再出现在清单与镜像里，保留历史号
+ * 即可。这样整理后下一条新增从压缩后的末尾继续（`seq = N`），而不是跳过所有
+ * 归档项占过的号。
  * @param items - 事项数组（不改写，只计算）。
  * @returns `{ seq, changes: [{ item, from, to }] }`。
  */
@@ -429,13 +449,14 @@ export function planCompactNumbers(items) {
   const changes = []
   const seq = { todo: 0, done: 0, branch: 0 }
   for (const kind of KINDS) {
-    const group = items.filter((item) => item.kind === kind).slice().sort((left, right) => {
-      const byArchived = (left.archived === true ? 1 : 0) - (right.archived === true ? 1 : 0)
-      if (byArchived !== 0) return byArchived
-      const byNumber = (left.number ?? Number.MAX_SAFE_INTEGER) - (right.number ?? Number.MAX_SAFE_INTEGER)
-      if (byNumber !== 0) return byNumber
-      return left.id.localeCompare(right.id)
-    })
+    const group = items
+      .filter((item) => item.kind === kind && item.archived !== true)
+      .slice()
+      .sort((left, right) => {
+        const byNumber = (left.number ?? Number.MAX_SAFE_INTEGER) - (right.number ?? Number.MAX_SAFE_INTEGER)
+        if (byNumber !== 0) return byNumber
+        return left.id.localeCompare(right.id)
+      })
     let next = 0
     for (const item of group) {
       next += 1

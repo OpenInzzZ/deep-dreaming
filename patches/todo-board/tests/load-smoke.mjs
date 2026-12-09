@@ -114,7 +114,6 @@ function harness(options = {}) {
   const routes = []
   const sections = []
   const tools = []
-  const commands = []
 
   ctx.provide('tools', {
     register(definition) {
@@ -142,21 +141,6 @@ function harness(options = {}) {
       }
     },
   })
-  if (options.skipCommands !== true) {
-    ctx.provide('commands', {
-      register(definition) {
-        // 同样照抄真实语义：重名抛错（`interaction/commands/src/index.ts:102-104`）。
-        if (commands.some((entry) => entry.name === definition.name)) {
-          throw new Error(`command "${definition.name}" is already registered (for a per-agent variant, mount a command-injected plugin under that agent's \`agent.ctx\`)`)
-        }
-        commands.push(definition)
-        return () => {
-          const index = commands.indexOf(definition)
-          if (index !== -1) commands.splice(index, 1)
-        }
-      },
-    })
-  }
   if (options.skipWebServer !== true) {
     ctx.provide('webServer', {
       register(route) {
@@ -168,7 +152,7 @@ function harness(options = {}) {
       },
     })
   }
-  return { ctx, routes, sections, tools, commands }
+  return { ctx, routes, sections, tools }
 }
 
 /**
@@ -285,7 +269,7 @@ try {
     // `{ default: {} }`。设置页按 `volatileForm(Config)` 取字段，所以断言必须
     // 逐个字段看 `meta.volatile`，否则这个测试会为错误的原因通过。
     const dict = host.Config.dict ?? {}
-    for (const key of ['rootDir', 'promptSection', 'tools', 'commands']) {
+    for (const key of ['rootDir', 'promptSection', 'tools']) {
       assert.ok(Object.hasOwn(dict, key), `Config must declare ${key}`)
       assert.equal(dict[key].meta?.volatile, true, `${key} must be .volatile()`)
     }
@@ -640,44 +624,45 @@ try {
     await fiber.dispose()
   })
 
-  console.log('— /workboard 命令 —')
-
-  await test('/workboard 注册到 commands，名字与输入提示都对', async () => {
-    const { ctx, commands } = harness()
-    const fiber = await mount(ctx)
+  await test('renumber 端点：不带 confirm 只预览，带 confirm 才写库', async () => {
+    const { ctx, routes } = harness()
+    const fiber = await mount(ctx, { rootDir: join(root, 'renumber') })
     try {
-      assert.equal(commands.length, 1, 'exactly one command must be registered')
-      const command = commands[0]
-      assert.equal(command.name, 'workboard')
-      assert.equal(command.definitionId, '@local/dsh-todo-board/workboard')
-      assert.match(command.description, /工作清单/)
-      assert.match(command.input.hint, /done <id\|#N>/)
-      assert.equal(typeof command.handler, 'function')
+      const add = (title) => callRoute(routes[0], {
+        url: '/todo-board/add',
+        headers: HOME_HEADERS,
+        body: JSON.stringify({ args: { kind: 'todo', title, project: 'p' } }),
+      })
+      await add('一号')
+      const second = await add('二号')
+      await add('三号')
+      await callRoute(routes[0], {
+        url: '/todo-board/remove',
+        headers: HOME_HEADERS,
+        body: JSON.stringify({ args: { id: second.body.value.item.id } }),
+      })
+
+      // 第一下：只预览，不写库（编号仍是 1 / 3）。
+      const preview = await callRoute(routes[0], { url: '/todo-board/renumber', headers: HOME_HEADERS, body: '{}' })
+      assert.equal(preview.status, 200)
+      assert.equal(preview.body.value.count, 1)
+      assert.equal(preview.body.value.changes[0].kind, 'todo')
+      const before = await callRoute(routes[0], { url: '/todo-board/view', headers: HOME_HEADERS, body: '{}' })
+      assert.deepEqual(before.body.value.items.map((item) => item.number), [1, 3])
+
+      // 第二下：confirm 才真正重排。
+      const executed = await callRoute(routes[0], {
+        url: '/todo-board/renumber',
+        headers: HOME_HEADERS,
+        body: JSON.stringify({ args: { confirm: true } }),
+      })
+      assert.equal(executed.status, 200)
+      assert.equal(executed.body.value.count, 1)
+      const after = await callRoute(routes[0], { url: '/todo-board/view', headers: HOME_HEADERS, body: '{}' })
+      assert.deepEqual(after.body.value.items.map((item) => item.number), [1, 2])
     } finally {
       await fiber.dispose()
     }
-  })
-
-  await test('commands 缺失时补丁照常装上（可选依赖，不是静态 inject）', async () => {
-    const { ctx, tools, routes } = harness({ skipCommands: true })
-    const fiber = await mount(ctx)
-    try {
-      // 关键：没有命令服务时，工具与路由仍然齐全——否则把 commands 写进静态
-      // inject 会让整个补丁在 headless 组合里永久 pending。
-      assert.equal(tools.length, 7, 'tools must still register without a command registry')
-      assert.equal(routes.length, 1, 'the route must still register without a command registry')
-      assert.ok(!host.inject.includes('commands'), 'commands must never be a static dependency')
-    } finally {
-      await fiber.dispose()
-    }
-  })
-
-  await test('命令 dispose 之后从注册表摘掉', async () => {
-    const { ctx, commands } = harness()
-    const fiber = await mount(ctx)
-    assert.equal(commands.length, 1)
-    await fiber.dispose()
-    assert.equal(commands.length, 0, 'the command must be unregistered with the fiber')
   })
 } finally {
   await rm(root, { recursive: true, force: true })

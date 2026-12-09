@@ -3,7 +3,7 @@
  *
  * 这个补丁解决的问题很具体：`taikoo-saas` 用 `TODO.md` / `DONE.md` /
  * `功能分支整理.md` 维护待办与已办，但那套文件天然属于一个仓库，换个工作区就
- * 看不见了。于是把清单搬到 `~/.dsh/todo-board/board.json`（一份，所有工作区
+ * 看不见了。于是把清单搬到 `~/.dsh/todo-board/board.db`（SQLite，一份，所有工作区
  * 共享），再用同样格式生成三份 Markdown 镜像，既能跨项目查，又保持原来的读法。
  *
  * 三个入口共用同一份数据：
@@ -21,7 +21,6 @@
 import z from '@deepseek-ai/schemastery'
 import { isVolatile } from '@deepseek-ai/cosmokit'
 import { createBoardAccess } from './board.js'
-import { COMMAND_NAME, isDuplicateCommand, registerTodoCommand } from './commands.js'
 import { createTools } from './tools.js'
 import { renderSummary } from './markdown.js'
 
@@ -39,11 +38,10 @@ export const Config = z.object({
   rootDir: z.string().default('').volatile(),
   promptSection: z.boolean().default(true).volatile(),
   tools: z.boolean().default(true).volatile(),
-  commands: z.boolean().default(true).volatile(),
 })
 
 /** 配置默认值（`apply` 可能收到空对象）。 */
-export const DEFAULTS = { rootDir: '', promptSection: true, tools: true, commands: true }
+export const DEFAULTS = { rootDir: '', promptSection: true, tools: true }
 
 /**
  * 解包 volatile 配置盒子。
@@ -217,6 +215,11 @@ export function apply(ctx, config = {}) {
       case 'archiveAll': return access.archiveAll(args.kind).then(markChanged)
       case 'remove': return access.remove(args.id).then(markChanged)
       case 'import': return access.importFile(args).then(markChanged)
+      // 编号整理：不带 `confirm` 只预览（不写库），带 `confirm: true` 才执行。
+      // 旧 #N 引用失效是不可逆的，所以按钮永远先走一次预览、由人再点确认。
+      case 'renumber': return args?.confirm === true
+        ? access.renumber().then(markChanged)
+        : access.renumberPreview()
       case 'export': {
         // `write` 重写三份镜像；`json` 额外导出一份 board.json 快照（备份 /
         // 人工排障 / 交给别的工具）。两者都没有时只回报路径与计数。
@@ -268,27 +271,6 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  // `/workboard` 斜杠命令。`commands` 是**可选**依赖：老宿主或纯 headless 组合可能没有
-  // 命令服务，写进静态 `inject` 会让整个补丁在那样的组合里永远 pending，连工具都
-  // 用不上。所以走动态 `ctx.inject(['commands'], …)` 探测——与右侧边栏的详情页
-  // 用的是同一种写法。
-  if (current().commands !== false) {
-    ctx.inject(['commands'], (commandCtx) => {
-      const dispose = commandCtx.effect(() => {
-        try {
-          return registerTodoCommand(commandCtx, access, { onChanged: refreshPrompt })
-        } catch (error) {
-          if (isDuplicateCommand(error, COMMAND_NAME)) {
-            commandCtx.logger?.warn?.(`todo-board: command "/${COMMAND_NAME}" is already registered, skipping`)
-            return () => {}
-          }
-          throw error
-        }
-      }, `todo-board: /${COMMAND_NAME} command`)
-      return dispose
-    })
-  }
-
   // 系统提示词小结：让模型知道跨项目清单里还有什么没做完。
   // `text` 支持一个 provider 函数（`PromptSection.text`），每次组装时调用，所以
   // 写动作之后只需要刷新 `promptText`，不必重新注册小节。
@@ -299,16 +281,16 @@ export function apply(ctx, config = {}) {
       order: 2450,
       text: () => (promptText.value.length > 0
         ? [
-          '以下是**跨项目**工作清单（`~/.dsh/todo-board/board.json`，所有工作区共享），',
+          '以下是**跨项目**工作清单（`~/.dsh/todo-board/board.db`，所有工作区共享），',
           '用 workboard_list 查看完整内容，workboard_add / workboard_complete / workboard_update 增改。',
           '',
           '记录新事项时请记到这里，**不要**写进当前仓库的 `TODO.md` / `DONE.md` 一类项目文件',
           '（那是项目自己的交付物）；会话内的 `todo_write` 只是本轮的临时清单，也不是这里。',
-          '用户也能用 `/workboard <标题>` 直接记一条。',
+          '用户在左侧边栏的「工作清单」页面直接新增；模型侧用上面的工具写入。',
           '清单里的 `#N` 是**创建时分配的稳定编号**：删除/完成中间一条不会回填，允许出现',
           '`#1 / #3` 这样的空号；引用用 `#N`，更新/完成等写操作用 id。',
-          '编号变大/空洞多时，请用户用 `/workboard renumber` 预览、`/workboard renumber confirm`',
-          '整理；整理会改变旧 #N 引用，不能自动做。',
+          '编号变大/空洞多时，让用户在工作清单页面点「重排编号」（两段确认）；',
+          '重排会改变旧 #N 引用，不能自动做。',
           '',
           promptText.value,
         ].join('\n')

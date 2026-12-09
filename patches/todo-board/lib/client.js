@@ -223,6 +223,7 @@ const CSS = [
   '.tb-primary{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 12px;border:none;border-radius:8px;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);font-family:inherit;font-size:12px;cursor:pointer}',
   '.tb-primary[disabled]{opacity:.5;cursor:default}',
   '.tb-error{margin:0;padding:8px 0;color:var(--dsw-alias-state-error-primary);font-size:12px;border-top:1px solid var(--dsw-alias-border-l2)}',
+  '.tb-note{margin:0;padding:8px 0;color:var(--dsw-alias-label-secondary);font-size:12px;border-bottom:1px solid var(--dsw-alias-border-l2)}',
 ].join('');
 
 const zh = {
@@ -244,7 +245,14 @@ const zh = {
   archive: '归档',
   archiveAll: '一键归档',
   archiveAllConfirm: '确认归档',
-  archiveAllHint: '把「已办」里所有条目归档（软删除：从列表与镜像消失，仍可在 board.json 中查回）',
+  archiveAllHint: '把「已办」里所有条目归档（软删除：从列表与镜像消失，仍可在 board.db / workboard_list includeArchived 中查回）',
+  renumber: '重排编号',
+  renumberConfirm: '确认重排',
+  renumberHint: '把待办 / 已办 / 功能分支的可见编号压成连续的 1..N（归档项不占号）。执行后旧 #N 引用会失效。',
+  renumberNoop: '编号已经连续，不需要重排。',
+  renumberPlan: '编号整理',
+  renumberSummary: '再点一次「确认重排」执行；旧 #N 引用会失效。',
+  renumberDone: '已重排编号',
   sections: '正文小节',
   error: '读取失败',
   busy: '处理中…',
@@ -281,7 +289,14 @@ const en = {
   archive: 'Archive',
   archiveAll: 'Archive all',
   archiveAllConfirm: 'Confirm archive',
-  archiveAllHint: 'Archive every DONE item (soft delete: it leaves the list and mirrors, and stays queryable in board.json)',
+  archiveAllHint: 'Archive every DONE item (soft delete: it leaves the list and mirrors, and stays queryable in board.db / workboard_list includeArchived)',
+  renumber: 'Renumber',
+  renumberConfirm: 'Confirm renumber',
+  renumberHint: 'Compress the visible numbers of TODO / DONE / Branches to 1..N (archived items take no numbers). Old #N references stop working after this.',
+  renumberNoop: 'Numbers are already contiguous — nothing to renumber.',
+  renumberPlan: 'Renumber plan',
+  renumberSummary: 'Click again to confirm; old #N references will stop working.',
+  renumberDone: 'Renumbered',
   sections: 'Body sections',
   error: 'Load failed',
   busy: 'Working…',
@@ -486,6 +501,11 @@ function BoardPage({ t }) {
   const [selectedId, setSelectedId] = useState(null);
   // 「一键归档」的两段式确认态：第一下只亮按钮，第二下才真正落到宿主。
   const [archiveAllArmed, setArchiveAllArmed] = useState(false);
+  // 「重排编号」的两段式确认：null = 未武装；否则保存宿主返回的预览结果
+  // （条数 / 分 kind 明细 / 新旧水位），第二下才真正写库。
+  const [renumberArmed, setRenumberArmed] = useState(null);
+  // 操作结果提示（跳过 / 已重排）；与错误行分开——它不是错误。
+  const [notice, setNotice] = useState('');
   // 详情栏宽度：null = 还没拖过，交给 CSS 的 clamp(300px,32%,440px) 随窗口缩放；
   // 拖过之后是固定 px，并记进 localStorage（下次打开还是这个宽度）。
   const [sideWidth, setSideWidth] = useState(() => readSavedDetailWidth());
@@ -517,6 +537,18 @@ function BoardPage({ t }) {
     const timer = setTimeout(() => setArchiveAllArmed(false), 5000);
     return () => clearTimeout(timer);
   }, [archiveAllArmed]);
+
+  // 重排会改整份清单：8 秒内没点第二下就自动收起；结果提示 10 秒后淡出。
+  useEffect(() => {
+    if (renumberArmed === null) return undefined;
+    const timer = setTimeout(() => setRenumberArmed(null), 8000);
+    return () => clearTimeout(timer);
+  }, [renumberArmed]);
+  useEffect(() => {
+    if (notice.length === 0) return undefined;
+    const timer = setTimeout(() => setNotice(''), 10000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   const items = view?.items ?? [];
   const filtered = useMemo(() => {
@@ -550,6 +582,7 @@ function BoardPage({ t }) {
 
   const act = useCallback(async (run) => {
     setBusy(true);
+    setNotice('');
     try {
       await run();
       await reload();
@@ -568,6 +601,60 @@ function BoardPage({ t }) {
       await call('add', { title, kind: draftKind, project: view?.items?.[0]?.project });
       setDraft('');
     })
+  };
+
+  /**
+   * 分 kind 条数的人话：`待办 9、已办 1、功能分支 4`。
+   * @param plan - `/todo-board/renumber` 的预览 / 执行结果。
+   */
+  const describePlan = (plan) => {
+    const counts = { todo: 0, done: 0, branch: 0 }
+    for (const change of plan?.changes ?? []) {
+      if (counts[change.kind] !== undefined) counts[change.kind] += 1
+    }
+    return [
+      [t('filterTodo'), counts.todo],
+      [t('filterDone'), counts.done],
+      [t('filterBranch'), counts.branch],
+    ].filter(([, count]) => count > 0).map(([label, count]) => label + ' ' + String(count)).join('、')
+  }
+
+  /**
+   * 重排编号：第一下只取预览（宿主不写库），第二下才执行。
+   *
+   * 两段式不是为了`多一步`，而是因为重排会改变旧 `#N` 引用的含义——与一键归档
+   * 一样是整表级动作，必须让人先看到`要动哪几类、各多少条`再确认。
+   */
+  const onRenumber = async () => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      if (renumberArmed === null) {
+        const plan = await call('renumber')
+        const seqSame = ['todo', 'done', 'branch'].every(
+          (kind) => (plan?.previousSeq?.[kind] ?? 0) === (plan?.seq?.[kind] ?? 0),
+        )
+        if ((plan?.count ?? 0) === 0 && seqSame) {
+          setRenumberArmed(null)
+          setNotice(t('renumberNoop'))
+        } else {
+          setRenumberArmed(plan)
+          setNotice(t('renumberPlan') + '：' + describePlan(plan) + ' · ' + t('renumberSummary'))
+        }
+      } else {
+        const result = await call('renumber', { confirm: true })
+        setRenumberArmed(null)
+        setNotice(t('renumberDone') + ' · ' + describePlan(result))
+        await reload()
+      }
+    } catch (cause) {
+      setRenumberArmed(null)
+      setError(String(cause?.message ?? cause))
+    } finally {
+      setBusy(false)
+    }
   };
 
   /**
@@ -646,6 +733,19 @@ function BoardPage({ t }) {
         ].join(' · '),
       }, 'sub'),
       jsx('span', { className: 'tb-grow' }, 'grow'),
+      // 重排编号：两段式——第一下取预览并亮成「确认重排 N 条」，第二下才写库。
+      jsx('button', {
+        type: 'button',
+        className: 'tb-action',
+        'data-action': 'renumber',
+        'data-armed': String(renumberArmed !== null),
+        title: t('renumberHint'),
+        disabled: busy || view === null ? true : undefined,
+        onClick: () => { void onRenumber() },
+        children: renumberArmed !== null
+          ? t('renumberConfirm') + ' ' + String(renumberArmed.count ?? 0)
+          : t('renumber'),
+      }, 'renumber'),
       jsx('button', {
         type: 'button', className: 'tb-icon-btn', title: t('refresh'), 'aria-label': t('refresh'),
         onClick: () => { void reload() }, disabled: busy ? true : undefined,
@@ -689,6 +789,9 @@ function BoardPage({ t }) {
         'aria-label': t('search'), onChange: (event) => setQuery(event.target.value),
       }, 'search'),
     ] }, 'toolbar'),
+    notice.length > 0
+      ? jsx('p', { className: 'tb-note', role: 'status', children: notice }, 'notice')
+      : null,
     jsxs('div', { className: 'tb-body', ref: bodyRef, children: [
       jsx('div', { className: 'tb-list', children: rows.length === 0
         ? jsx('p', { className: 'tb-empty', children: view === null ? t('busy') : t('empty') }, 'empty')

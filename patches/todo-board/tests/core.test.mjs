@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import assert from 'node:assert/strict'
 
@@ -31,12 +32,7 @@ import {
 } from '../lib/store.js'
 import { anchorOf, branchSuffix, renderBranchDoc, renderDoneDoc, renderItemDoc, renderTodoDoc } from '../lib/markdown.js'
 import { parseMarkdown, projectOfPath } from '../lib/import.js'
-import {
-  executeTodoCommand,
-  inferKind,
-  isDuplicateCommand,
-  resolveRef,
-} from '../lib/commands.js'
+import { openDatabase } from '../lib/sqlite.js'
 import {
   addItem,
   archiveItem,
@@ -651,75 +647,7 @@ await test('access.detail 对不存在的 id 报 item-not-found', async () => {
   }
 })
 
-console.log('\n— /workboard 命令 —')
-
-/** 造一条命令调用。handler 只读 `agent.session.header.cwd` 与 `rawInput`。 */
-function invocationOf(rawInput, cwd = 'D:\\GitHub\\deep-dreaming') {
-  return { agent: { session: { header: { cwd } } }, rawInput, attachments: [], signal: new AbortController().signal }
-}
-
-await test('resolveRef 认 #序号、裸数字与完整 id，并按 kind 限定', () => {
-  const items = [
-    { id: 'a', kind: 'todo', number: 1, title: '待办一' },
-    { id: 'b', kind: 'done', number: 1, title: '已办一' },
-    { id: 'c', kind: 'todo', number: 7, title: '待办七', archived: true },
-  ]
-  assert.equal(resolveRef(items, '#1', ['todo']).id, 'a')
-  assert.equal(resolveRef(items, '1', ['done']).id, 'b')
-  // 同号的多条里优先未归档的那条。
-  const mixed = [{ id: 'x', kind: 'todo', number: 1, title: '旧的', archived: true }, { id: 'y', kind: 'todo', number: 1, title: '新的' }]
-  assert.equal(resolveRef(mixed, '#1').id, 'y')
-  assert.equal(resolveRef(items, 'tb_unknown'), undefined)
-  assert.equal(resolveRef(items, ''), undefined)
-})
-
-await test('inferKind 先看显式参数，再按文件名认三份文档', () => {
-  assert.equal(inferKind('done', 'whatever.md'), 'done')
-  assert.equal(inferKind('', 'D:\\taikoo-saas\\TODO.md'), 'todo')
-  assert.equal(inferKind('', 'D:\\taikoo-saas\\DONE.md'), 'done')
-  assert.equal(inferKind('', 'D:\\taikoo-saas\\zky_doc\\功能分支整理.md'), 'branch')
-  assert.equal(inferKind('', 'D:\\notes\\random.md'), undefined)
-})
-
-await test('/workboard <标题> 记一条待办，project 取工作区目录名', async () => {
-  const { root } = await scratch()
-  try {
-    const access = createBoardAccess({ rootDir: root })
-    let refreshed = 0
-    const result = await executeTodoCommand(access, invocationOf('修好登录页的报错'), { onChanged: () => { refreshed += 1 } })
-    assert.equal(result.kind, 'success')
-    assert.match(result.text, /已记到跨项目工作清单：/)
-    assert.match(result.text, /deep-dreaming/)
-    // 写动作必须让提示词缓存失效，否则下一轮还读旧摘要。
-    assert.equal(refreshed, 1)
-    const view = await access.view()
-    assert.equal(view.items[0].title, '修好登录页的报错')
-    assert.equal(view.items[0].project, 'deep-dreaming')
-    // 镜像同时落盘。
-    assert.match(await readFile(access.paths.todo, 'utf8'), /修好登录页的报错/)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-await test('/workboard 无参列出未完成项，且不含已办', async () => {
-  const { root } = await scratch()
-  try {
-    const access = createBoardAccess({ rootDir: root })
-    const added = await access.add({ title: '甲', project: 'p' })
-    await access.add({ title: '乙', project: 'p' })
-    await access.complete(added.item.id, {})
-    const result = await executeTodoCommand(access, invocationOf(''))
-    assert.equal(result.kind, 'success')
-    assert.match(result.text, /未完成的待办 1 条/)
-    // 归档的「甲」仍是 #1，剩下的「乙」保持创建时的 #2——编号是稳定引用，
-    // 不随列表位置变化（这是用户明确要求的：他给的 #N 不能因为完成/删除而指到别的条目）。
-    assert.match(result.text, /#2 \[TODO\] · p  乙/)
-    assert.ok(!result.text.includes('甲'), 'the completed item must not be listed as open')
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
+console.log('\n— 编号整理 —')
 
 await test('删除中间一条不回填编号，历史水位不下降', async () => {
   const { root } = await scratch()
@@ -791,7 +719,7 @@ await test('完成中间一条后，后面的编号保持不动，跨项目也�
   }
 })
 
-await test('/workboard renumber 预览不写，confirm 整理编号', async () => {
+await test('renumberPreview 只读不写，access.renumber 才整理编号', async () => {
   const { root } = await scratch()
   try {
     const access = createBoardAccess({ rootDir: root })
@@ -801,16 +729,14 @@ await test('/workboard renumber 预览不写，confirm 整理编号', async () =
     await access.remove(second.item.id)
     assert.deepEqual((await access.view()).items.map((item) => item.number), [1, 3])
 
-    const preview = await executeTodoCommand(access, invocationOf('renumber'))
-    assert.equal(preview.kind, 'success')
-    assert.match(preview.text, /编号整理预览/)
-    assert.match(preview.text, /丙  #3 → #2/)
+    const preview = await access.renumberPreview()
+    assert.equal(preview.count, 1)
+    assert.deepEqual(preview.changes.map((change) => [change.title, change.from, change.to]), [['丙', 3, 2]])
     // 预览不能落盘：编号仍然是 #1 / #3。
     assert.deepEqual((await access.view()).items.map((item) => item.number), [1, 3])
 
-    const confirmed = await executeTodoCommand(access, invocationOf('renumber confirm'))
-    assert.equal(confirmed.kind, 'success')
-    assert.match(confirmed.text, /已整理 1 条编号/)
+    const result = await access.renumber()
+    assert.equal(result.count, 1)
     const after = await access.view()
     assert.deepEqual(after.items.map((item) => item.number), [1, 2])
     assert.equal(after.board.seq.todo, 2)
@@ -823,113 +749,146 @@ await test('/workboard renumber 预览不写，confirm 整理编号', async () =
   }
 })
 
-await test('/workboard done 用 #序号 完成，回执带上新编号', async () => {
+await test('renumber 后新增接在可见末尾，不跳过归档项占的号', async () => {
   const { root } = await scratch()
   try {
     const access = createBoardAccess({ rootDir: root })
-    await access.add({ title: '要被完成的', project: 'p' })
-    const result = await executeTodoCommand(access, invocationOf('done #1'))
-    assert.equal(result.kind, 'success')
-    assert.match(result.text, /已办：/)
+    const added = []
+    for (const title of ['甲', '乙', '丙', '丁', '戊', '己', '庚']) {
+      added.push(await access.add({ title, project: 'p' }))
+    }
+    // 完成 #2：它被归档并保留 #2，剩余可见待办是 1,3,4,5,6,7。
+    await access.complete(added[1].item.id, {})
+    const before = await access.view()
+    assert.deepEqual(
+      before.items.filter((item) => item.kind === 'todo').map((item) => item.number),
+      [1, 3, 4, 5, 6, 7],
+    )
+
+    await access.renumber()
+    const after = await access.view()
+    assert.deepEqual(
+      after.items.filter((item) => item.kind === 'todo').map((item) => item.number),
+      [1, 2, 3, 4, 5, 6],
+    )
+    assert.equal(after.board.seq.todo, 6)
+
+    // 归档项保留历史号；它与活条目 #2 重号是合法且不可见的——默认按 number
+    // 过滤只看未归档条目。
+    const archived = after.board.items.find((item) => item.kind === 'todo' && item.archived === true)
+    assert.equal(archived.number, 2)
+    const liveTwo = after.items.find((item) => item.number === 2)
+    assert.deepEqual(filterItems(after.board.items, { kind: 'todo', number: 2 }).map((item) => item.id), [liveTwo.id])
+
+    // 关键回归：下一条新增接在可见末尾 #7，而不是跳过归档项占的号变成 #8。
+    const next = await access.add({ title: '辛', project: 'p' })
+    assert.equal(next.number, 7)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+await test('renumber 编号已连续时也会收低新号水位', async () => {
+  const { root } = await scratch()
+  try {
+    const access = createBoardAccess({ rootDir: root })
+    await access.add({ title: '甲', project: 'p' })
+    await access.add({ title: '乙', project: 'p' })
+    const third = await access.add({ title: '丙', project: 'p' })
+    await access.complete(third.item.id, {})
+
+    // 未归档编号已经是 1,2，但水位还停在归档项用掉的 3。
+    const before = await access.view()
+    assert.deepEqual(
+      before.items.filter((item) => item.kind === 'todo').map((item) => item.number),
+      [1, 2],
+    )
+    assert.equal(before.board.seq.todo, 3)
+
+    const preview = await access.renumberPreview()
+    assert.equal(preview.count, 0)
+    assert.equal(preview.previousSeq.todo, 3)
+    assert.equal(preview.seq.todo, 2)
+
+    const result = await access.renumber()
+    assert.equal(result.count, 0)
+    assert.equal((await access.view()).board.seq.todo, 2)
+    assert.equal((await access.add({ title: '丁', project: 'p' })).number, 3)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+await test('renumberPreview 带出功能分支的变更，执行后分支编号连续', async () => {
+  const { root } = await scratch()
+  try {
+    const access = createBoardAccess({ rootDir: root })
+    const todos = []
+    for (let index = 0; index < 12; index += 1) {
+      todos.push(await access.add({ title: `待办${index + 1}`, project: 'p' }))
+    }
+    await access.add({ kind: 'branch', title: '分支甲', project: 'p', module: 'M' })
+    const branchSecond = await access.add({ kind: 'branch', title: '分支乙', project: 'p', module: 'M' })
+    await access.add({ kind: 'branch', title: '分支丙', project: 'p', module: 'M' })
+    // 制造空洞：待办 11 条要变号 + 分支 1 条。
+    await access.remove(todos[0].item.id)
+    await access.remove(branchSecond.item.id)
+
+    const preview = await access.renumberPreview()
+    assert.equal(preview.count, 12)
+    const byKind = (kind) => preview.changes.filter((change) => change.kind === kind)
+    assert.equal(byKind('todo').length, 11)
+    assert.equal(byKind('branch').length, 1)
+    assert.deepEqual(byKind('branch').map((change) => [change.title, change.from, change.to]), [['分支丙', 3, 2]])
+
+    // 执行后功能分支确实被重排成 1..N，而不是只动待办。
+    await access.renumber()
     const view = await access.view()
-    assert.equal(view.items.filter((item) => item.kind === 'done').length, 1)
-    // 原条目归档而不是消失。
-    assert.equal(view.board.items.find((item) => item.kind === 'todo').archived, true)
+    assert.deepEqual(
+      view.items.filter((item) => item.kind === 'branch').map((item) => item.number),
+      [1, 2],
+    )
+    assert.equal(view.board.seq.branch, 2)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
 })
 
-await test('/workboard done 对不存在的序号给人话，而不是抛栈', async () => {
+await test('旧库的编号唯一索引迁移为只约束未归档行', async () => {
   const { root } = await scratch()
   try {
-    const access = createBoardAccess({ rootDir: root })
-    const result = await executeTodoCommand(access, invocationOf('done #99'))
-    assert.equal(result.kind, 'error')
-    assert.match(result.text, /找不到 #99/)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
+    const file = boardPaths(root).db
+    const legacy = new DatabaseSync(file)
+    legacy.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE items (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, number INTEGER NOT NULL,
+        project TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT '',
+        date TEXT NOT NULL, module TEXT, flags TEXT, sections TEXT NOT NULL DEFAULT '{}',
+        tags TEXT NOT NULL DEFAULT '[]', archived INTEGER NOT NULL DEFAULT 0,
+        from_id TEXT, completed_id TEXT, completed_at TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX items_kind_number ON items(kind, number);
+    `)
+    legacy.close()
 
-await test('/workboard del 真的删掉', async () => {
-  const { root } = await scratch()
-  try {
-    const access = createBoardAccess({ rootDir: root })
-    await access.add({ title: '待删', project: 'p' })
-    const result = await executeTodoCommand(access, invocationOf('del #1'))
-    assert.equal(result.kind, 'success')
-    assert.match(result.text, /已删除：/)
-    const view = await access.view()
-    assert.equal(view.board.items.length, 0)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
+    const db = await openDatabase(file)
+    try {
+      const names = db.prepare("PRAGMA index_list('items')").all().map((row) => row.name)
+      assert.ok(!names.includes('items_kind_number'), 'the legacy global unique index must be dropped')
+      assert.ok(names.includes('items_kind_number_live'), 'the partial unique index must exist')
+      assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value, '2')
 
-await test('/workboard import 按文件名认 kind 并幂等', async () => {
-  const { root } = await scratch()
-  const source = await mkdtemp(join(tmpdir(), 'todo-board-src-'))
-  try {
-    const access = createBoardAccess({ rootDir: root })
-    const doc = join(source, 'DONE.md')
-    await writeFile(doc, [
-      '# DONE 清单',
-      '',
-      '## 已完成事项',
-      '',
-      '### ✅ 修好了一个 bug — 2026-11-18',
-      '',
-      '**根因**',
-      '',
-      '空指针。',
-      '',
-    ].join('\n'), 'utf8')
-    const first = await executeTodoCommand(access, invocationOf(`import ${doc}`))
-    assert.equal(first.kind, 'success')
-    assert.match(first.text, /导入 1 条（done/)
-    const second = await executeTodoCommand(access, invocationOf(`import ${doc}`))
-    assert.match(second.text, /导入 0 条（done，跳过已存在的 1 条）/)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-    await rm(source, { recursive: true, force: true })
-  }
-})
-
-await test('/workboard import 认不出 kind 时要求显式给出', async () => {
-  const { root } = await scratch()
-  try {
-    const access = createBoardAccess({ rootDir: root })
-    const result = await executeTodoCommand(access, invocationOf('import D:\\notes\\random.md'))
-    assert.equal(result.kind, 'error')
-    assert.match(result.text, /判断不出/)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-await test('/workboard export 重写三份镜像', async () => {
-  const { root } = await scratch()
-  try {
-    const access = createBoardAccess({ rootDir: root })
-    await access.add({ title: '有东西才写', project: 'p' })
-    const result = await executeTodoCommand(access, invocationOf('export'))
-    assert.equal(result.kind, 'success')
-    assert.match(result.text, /已重写 3 份 Markdown 镜像/)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-await test('/workboard help 与写错的子命令都给出用法', async () => {
-  const { root } = await scratch()
-  try {
-    const access = createBoardAccess({ rootDir: root })
-    const help = await executeTodoCommand(access, invocationOf('help'))
-    assert.match(help.text, /\/workboard done <id\|#序号>/)
-    const missing = await executeTodoCommand(access, invocationOf('done'))
-    assert.equal(missing.kind, 'error')
-    assert.match(missing.text, /缺少要标记已办的事项/)
+      const insert = db.prepare(`INSERT INTO items
+        (id, kind, number, project, title, date, archived, created_at, updated_at)
+        VALUES (?, 'todo', ?, 'p', ?, '2026-01-01', ?, '', '')`)
+      insert.run('a', 2, '活', 0)
+      insert.run('b', 2, '归档', 1)
+      assert.throws(() => insert.run('c', 2, '重复活条目', 0), /UNIQUE/)
+    } finally {
+      db.close()
+    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -971,13 +930,6 @@ await test('archiveAll 一键归档「已办」：全部软删除、镜像同步
   } finally {
     await rm(root, { recursive: true, force: true })
   }
-})
-
-await test('isDuplicateCommand 只认命令重名那一种消息', () => {
-  assert.equal(isDuplicateCommand(new Error('command "todo" is already registered (for a per-agent variant, mount a command-injected plugin under that agent\'s `agent.ctx`)'), 'todo'), true)
-  assert.equal(isDuplicateCommand(new Error('command "other" is already registered'), 'todo'), false)
-  assert.equal(isDuplicateCommand(new Error('boom'), 'todo'), false)
-  assert.equal(isDuplicateCommand(undefined, 'todo'), false)
 })
 
 console.log(`\n${failed === 0 ? 'ALL PASS' : 'FAILED'} — ok ${passed} / fail ${failed}`)

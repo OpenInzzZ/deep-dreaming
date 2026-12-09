@@ -21,6 +21,7 @@ import {
   mergeItem,
   normalizeBoard,
   nowIso,
+  planCompactNumbers,
   resolveBoardRoot,
   saveBoard,
   sortItems,
@@ -110,6 +111,10 @@ export function createBoardAccess(config) {
     },
     /** 从 Markdown 导入。 */
     importFile: (options) => importFile(access, options),
+    /** 预览编号整理（不写库）。 */
+    renumberPreview: () => previewRenumber(access),
+    /** 执行编号整理（会改变已有编号，调用方必须先让用户确认）。 */
+    renumber: () => renumberBoard(access),
     /** 只重写镜像。 */
     refreshMirrors: () => refreshMirrors(access),
     /** 导出 board.json 快照（显式动作：备份 / 人工排障 / 交给别的工具）。 */
@@ -206,13 +211,42 @@ export async function completeItemById(access, id, patch) {
 }
 
 /**
- * 显式整理编号：每个 kind 内按「未归档在前、归档在后」重排成 1..N。
+ * 预览一次编号整理（不写库）：面板上的「重排编号」第一下用它。
+ *
+ * 返回与 `renumberBoard` 同形的变更列表，前端据此显示分 kind 的条数与确认文案；
+ * 预览本身绝不落盘——旧 `#N` 引用失效是不可逆的，必须由人再点一次确认。
+ * @param access - 访问器。
+ * @returns `{ count, changes, seq, previousSeq }`。
+ */
+export async function previewRenumber(access) {
+  const board = normalizeBoard(await access.read())
+  const plan = planCompactNumbers(board.items)
+  return {
+    count: plan.changes.length,
+    changes: plan.changes.map(({ item, from, to }) => ({
+      id: item.id,
+      kind: item.kind,
+      title: item.title,
+      archived: item.archived === true,
+      from,
+      to,
+    })),
+    seq: plan.seq,
+    previousSeq: board.seq,
+  }
+}
+
+/**
+ * 显式整理编号：每个 kind 内把**未归档**条目重排成 1..N，并把新号水位收回到 N。
  *
  * 这是唯一会主动改变已有编号的入口，必须由用户确认（命令的 `confirm`）。
  * 整理后旧 `#N` 引用失效；不在每次保存时自动重排，就是为了不让用户刚给的
  * 编号在下一轮悄悄指向别的条目。
+ *
+ * 归档项保留历史号、不参与重排，也不占新号水位——否则压缩掉可见空洞后，下一条
+ * 新增仍会跳过归档项占掉的那一段。因此「只收水位、不变号」也是一次有效整理。
  * @param access - 访问器。
- * @returns `{ count, changes, seq }`。
+ * @returns `{ count, changes, seq, previousSeq }`。
  */
 export async function renumberBoard(access) {
   return access.write((board) => {
@@ -225,13 +259,15 @@ export async function renumberBoard(access) {
       from,
       to,
     }))
-    if (changes.length === 0) {
-      return { changed: false, result: { count: 0, changes: [], seq: plan.seq } }
+    const previousSeq = { ...board.seq }
+    const seqChanged = KINDS.some((kind) => (previousSeq[kind] ?? 0) !== plan.seq[kind])
+    if (changes.length === 0 && !seqChanged) {
+      return { changed: false, result: { count: 0, changes: [], seq: plan.seq, previousSeq } }
     }
     return {
       changed: true,
       board: { ...board, seq: plan.seq, items: board.items },
-      result: { count: changes.length, changes, seq: plan.seq },
+      result: { count: changes.length, changes, seq: plan.seq, previousSeq },
     }
   }).then((outcome) => outcome.result)
 }
