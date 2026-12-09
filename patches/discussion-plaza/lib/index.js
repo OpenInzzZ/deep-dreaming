@@ -69,7 +69,7 @@ export const Config = z.object({
   notify: z.boolean().default(true).volatile(),
   /** 是否允许 `@工作区` / wake 参数点名唤醒空闲会话。 */
   wakeOnMention: z.boolean().default(true).volatile(),
-  /** 目标会话未加载（offline）时，是否自动 resume 再唤醒（恢复出的会话空闲后释放）。 */
+  /** 目标会话未加载（offline）时，是否自动 resume 再唤醒（resume 出的会话保持加载）。 */
   wakeResume: z.boolean().default(true).volatile(),
   /** 默认写锁租约（秒）。 */
   lockTtlSec: z.number().default(120).volatile(),
@@ -290,40 +290,20 @@ export function apply(ctx, config = {}) {
       `不需要回复时 plaza_read ${group.id} 标记已读即可；不再参与用 plaza_leave ${group.id}。`,
     ].join('\n')
   }
-  // 为唤醒而 resume 出来的会话：空闲约 1 分钟后释放，避免插件把会话长期驻留内存。
-  // 只释放自己 resume 的 handle —— 用户手动打开的会话不在这里，不会被误关。
+  // 为唤醒而 resume 出来的会话：**保持加载**，只在插件卸载时释放。
+  //
+  // 不能按「空闲 N 分钟」自动 dispose：`AgentHandle.dispose()` 会把 Session 从
+  // live store 摘掉并触发 `session/disposed`，DSH 的会话列表据此把该行当成
+  // 「会话被删除」移除（要重连/刷新才会重新拉全量列表）。用户视角就是
+  // "被唤醒的会话过一会儿又不见了"。保持加载与用户手动打开一个会话同语义，
+  // 内存代价可以接受；插件卸载时统一释放自己 resume 的 handle。
   const resumedHandles = new Map()
-  const WAKE_RESUME_IDLE_MS = 60_000
-  const WAKE_RESUME_SWEEP_MS = 30_000
-  ctx.effect(() => {
-    const timer = setInterval(() => {
-      const now = Date.now()
-      for (const [key, entry] of [...resumedHandles]) {
-        const agent = entry.handle?.agent
-        if (agent === undefined || agent.status !== 'idle') {
-          entry.idleSince = undefined
-          continue
-        }
-        if (entry.idleSince === undefined) {
-          entry.idleSince = now
-          continue
-        }
-        if (now - entry.idleSince < WAKE_RESUME_IDLE_MS) continue
-        resumedHandles.delete(key)
-        Promise.resolve().then(() => entry.handle?.dispose?.()).catch((error) => {
-          ctx.logger?.warn?.(`discussion-plaza: dispose resumed session failed: ${String(error?.message ?? error)}`)
-        })
-      }
-    }, WAKE_RESUME_SWEEP_MS)
-    timer.unref?.()
-    return () => {
-      clearInterval(timer)
-      for (const entry of resumedHandles.values()) {
-        Promise.resolve().then(() => entry.handle?.dispose?.()).catch(() => undefined)
-      }
-      resumedHandles.clear()
+  ctx.effect(() => () => {
+    for (const entry of resumedHandles.values()) {
+      Promise.resolve().then(() => entry.handle?.dispose?.()).catch(() => undefined)
     }
-  }, 'discussion-plaza: release resumed wake sessions')
+    resumedHandles.clear()
+  }, 'discussion-plaza: release resumed wake sessions on unload')
 
   const wakeTargets = async ({ group, message, sender, targets }) => {
     if (current().wakeOnMention === false) return []
@@ -340,7 +320,7 @@ export function apply(ctx, config = {}) {
           agent = handle?.agent
           if (agent === undefined) throw new Error('resume returned no agent')
           resumed = true
-          resumedHandles.set(participant.key, { handle, idleSince: undefined })
+          resumedHandles.set(participant.key, { handle })
         } catch (error) {
           ctx.logger?.warn?.(`discussion-plaza: resume failed for ${participant.key}: ${String(error?.message ?? error)}`)
           results.push({ ...base, status: 'resume-failed' })
@@ -510,7 +490,7 @@ export function apply(ctx, config = {}) {
         '  消息只写进组里，**对方不会被唤醒**，要等它下次打开这个组才看到。所以「回复/提问给别的工作区」',
         '  必须点名，否则等于对方收不到。忙碌/未加载只回执 busy/offline，不会硬打扰。',
         '  目标会话未加载（offline）时默认自动 resume 再唤醒（配置 `wakeResume: false` 关闭）；',
-        '  恢复出的会话空闲约 1 分钟后自动释放，历史与未读不丢。',
+        '  恢复出的会话保持加载（与手动打开同语义），历史与未读不丢。',
         '  只在确实需要对方回应时点名，不要 @ 全组。',
         '- 同一工作区可能有多个会话：`@工作区` 会叫到该工作区所有 live 会话；要精确点名用 `@工作区/<sessionId>`',
         '  或 `wake: [key]`。回复用 `#seq` 引用，不要整段复述对方原文；超长分析写进仓库文档，广场只发摘要和链接。',

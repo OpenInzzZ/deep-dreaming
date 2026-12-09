@@ -224,8 +224,11 @@ B：plaza_confirm_close { id } → 已关闭（只读）
 - **未加载的会话会自动恢复再唤醒**（`wakeResume`，默认开）：目标 session 不在 live 列表里时，
   host 先 `ctx.agents.resume({ resumeSessionId })` 把会话加载回内存，再 `followup`，回执状态
   `resumed`；恢复失败（会话缺失/损坏/没有模型路由）回执 `resume-failed`，不伪造成功。
-  恢复出的会话空闲约 1 分钟后由插件释放——**只释放自己 resume 的 handle**，不会动用户手动
-  打开的会话；历史与未读水位不丢。关掉它（`wakeResume: false`）就回到「未加载 → `offline`」。
+  恢复出的会话会**保持加载**（与用户手动打开同语义），不再按空闲时间自动释放——自动
+  `handle.dispose()` 会把 Session 从 live store 摘掉并触发 `session/disposed`，DSH 的会话
+  列表会把那一行当成"会话被删除"移除，用户看到的就是"被唤醒的会话过一会儿又不见了"。
+  插件卸载时统一释放自己 resume 的 handle；历史与未读水位不丢。关掉它（`wakeResume: false`）
+  就回到「未加载 → `offline`」。
 - **`@` 的边界**：`@工作区` 后面紧跟中文、标点或空白都算点名（`@taikoo-saas请看` 有效）；
   `@alpha` 不会误中 `@alphabet`，也不会误中 `@beta/s-b` 的前缀（`/` 是 key 分隔符）。
   精确点名用 `@工作区/<sessionId>` 或 `wake: [key]`。
@@ -243,7 +246,7 @@ B：plaza_confirm_close { id } → 已关闭（只读）
 | `promptSection` | `true` | 是否注入系统提示词说明 |
 | `notify` | `true` | 是否注入 `agent/pre-step` 未读/待确认通知 |
 | `wakeOnMention` | `true` | 是否允许 `@工作区` / `wake` 参数点名唤醒空闲会话 |
-| `wakeResume` | `true` | 目标会话未加载（offline）时是否自动 resume 再唤醒；恢复出的会话空闲约 1 分钟后释放 |
+| `wakeResume` | `true` | 目标会话未加载（offline）时是否自动 resume 再唤醒；恢复出的会话保持加载，插件卸载时释放 |
 | `lockTtlSec` | `120` | 默认写锁租约（15–600 秒） |
 | `closeGraceMin` | `0` | 关闭确认中失联参与者的宽限分钟数；0 = 严格等待 |
 

@@ -504,6 +504,41 @@ try {
     }
   })
 
+  await test('resume 出的会话不按空闲自动释放（否则 UI 会把它当成会话被删）', async () => {
+    const { ctx, tools, liveAgents, resumable } = harness()
+    const intervalDelays = []
+    const originalSetInterval = globalThis.setInterval
+    globalThis.setInterval = (callback, ms, ...args) => {
+      intervalDelays.push(ms)
+      return originalSetInterval(callback, ms, ...args)
+    }
+    let fiber
+    try {
+      fiber = await mount(ctx, { rootDir: join(root, 'wake-keep-alive') })
+      globalThis.setInterval = originalSetInterval
+      const byName = new Map(tools.map((tool) => [tool.name, tool]))
+      const created = await byName.get('plaza_create').execute({ title: '唤醒保持', intro: '开场' }, execFor(A))
+      const id = created.group.id
+      await byName.get('plaza_join').execute({ id }, execFor(B))
+      const resumedAgent = { status: 'idle', followup() {} }
+      resumable.set('s-b', resumedAgent)
+      const result = await byName.get('plaza_append').execute({ id, body: '请 @beta 看一下', wake: ['beta'] }, execFor(A))
+      assert.equal(result.wake[0].status, 'resumed')
+      assert.equal(liveAgents.get('s-b'), resumedAgent, 'the resumed session stays live')
+      // 插件不再注册「空闲 N 分钟就 dispose」的扫描定时器：那个 dispose 会把
+      // Session 从 live store 摘掉，DSH 的会话列表会直接把这一行移除。
+      assert.equal(intervalDelays.filter((ms) => ms === 30_000).length, 0,
+        'the idle-release sweep timer must not come back')
+      // 但插件仍然拥有自己 resume 的 handle：卸载时统一释放。
+      await fiber.dispose()
+      fiber = undefined
+      assert.equal(liveAgents.get('s-b'), undefined, 'plugin unload releases the resumed handle')
+    } finally {
+      globalThis.setInterval = originalSetInterval
+      await fiber?.dispose?.().catch(() => undefined)
+    }
+  })
+
   await test('wakeOnMention:false 时点名只记录、不投递 followup', async () => {
     const { ctx, tools, liveAgents } = harness()
     const fiber = await mount(ctx, { rootDir: join(root, 'wake-off'), wakeOnMention: false })
